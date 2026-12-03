@@ -154,6 +154,7 @@ dsh-lark-link/
 │   │   ├── message-handler.ts   # 入站编排（去重/表情/路由/注入）
 │   │   ├── command-router.ts    # 三级分流
 │   │   ├── notification-service.ts
+│   │   ├── agent-error-notice.ts     # 上游额度/限流(429)错误 → 飞书提示（分类 + 每会话冷却）
 │   │   ├── diagnostics-service.ts    # 脱敏诊断包
 │   │   └── status-formatter.ts       # 纯函数
 │   ├── presentation/
@@ -244,6 +245,7 @@ agent 工具调用
 | **deps 快照断链** | **BridgeContext/Deps 的可变字段一律 getter 化 lazy resolve，禁止装配期快照**（pi 版断链根因：startBridge 前构造 deps，outbox 等恒 undefined → 消息静默丢弃；Cordis inject 异步激活有同构风险） | pi 版 01f978a 根因 #3，已实机确认 |
 | 探活瞬态错误崩溃 | probe/网络调用重试+降级（ECONNRESET 等瞬态错误不崩溃），只有持续失败才 degrade | pi 版 ec64036，已实机确认 |
 | 锁持有者存活校验 | gateway 锁读取必须校验 pid 存活（readLive 语义），僵尸锁自动清理 | pi 版 01f978a 根因 #2，已实机确认 |
+| 模型额度/限流（上游 429）静默无回复 | adapter 把非图片类 `agent/error` 交给 `agent-error-notice` 分类（quota vs rate-limit，提取 reset 时间），经 outbox `kind:"notify"` 回投该会话；同会话 10min 冷却防刷屏；silent-turn 通用提示在该窗口内让位，避免叠发 | **GH #19 实机事故**（周额度耗尽 → 飞书零回复，靠查日志定位耗时半天） |
 | DSH 子进程剥 `DSH_*`/密钥 env | 桥不起子进程持凭据；凭据走 ctx.credentials per-op resolve | DSH 调研 §5.1 |
 
 ---

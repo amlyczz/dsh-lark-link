@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.6.3
+
+### Fix: 模型额度/限流（上游 429）静默无回复 — 错误透传到飞书（GH #19）
+
+上游返回 `429 AccountQuotaExceeded`（周额度耗尽）时，`agent/error` 处理器只写了一条 `logger.warn`，飞书 DM 表现为「发了消息没回复」：用户无法区分桥挂了、模型挂了还是额度耗尽，本次事故靠人工翻 `web.out.log` 才定位。现在这类失败会**透传成一条中文提示**到对应会话。
+
+- **新增 `agent-error-notice`（application 层）**：识别 `429` / `AccountQuotaExceeded` / `insufficient_quota` / `quota` / `rate limit` / `RESOURCE_EXHAUSTED` 等，区分「额度耗尽」与「限流」两类；从上游文案里提取重置时间（`reset at 2026-11-23 00:00:00 +0800 CST`、`retry after 3 hours`、`2 小时后重置`），格式化后经 **outbox（`kind:"notify"`）** 回投，享受 outbox 的 at-least-once 与分航道保证。
+- **每会话 10 分钟冷却**：额度长时间耗尽时同一条提示不会刷屏（`cooldownMs` 可注入，测试用假时钟）。
+- **silent-turn 通用提示让位**：`turn/end` 的「本轮没有产出回复」提示在该窗口内不再叠发，用户只会看到一条准确的原因；同时它也复用同一冷却窗口，避免每条入站消息都催一次。
+- **adapter 保持无策略**：`agent/error` 只把**非图片类**失败交给桥（新增 `onAgentError` 注入点），分类与投递全在 application 层；图片不支持仍走原有「标记会话 + 纯文本重试」路径，不会误报为额度问题。通知钩子抛错/投递失败都被吞掉并记日志，绝不影响原有错误处理。
+- 回归测试：新增 `test/unit/application/agent-error-notice.test.ts`（13 例：分类、重置时间提取、抑制图片误报、冷却窗口、异常通道不炸）与 3 例 adapter 透传测试。
+
 ## 0.6.2
 
 ### Fix: 空闲回收后 resume 的 agent id 不变 → 未重挂 session/event 订阅 → 飞书侧静默无回复 (GH #18)

@@ -37,6 +37,7 @@ import {
 	type FeishuSender,
 } from "./application/bridge-context.ts";
 import { createMessageHandler } from "./application/message-handler.ts";
+import { createAgentErrorNotifier } from "./application/agent-error-notice.ts";
 import { startMediaSweeper } from "./application/media-retention.ts";
 import {
 	createCommandRouter,
@@ -257,6 +258,10 @@ export function apply(ctx: Context, rawConfig: unknown): void {
 		.toString(36)
 		.slice(2, 6)}`;
 	let backend: ReturnType<typeof createDshAdapter> | undefined;
+	// GH #19: upstream quota / rate-limit notices. Late-bound because the
+	// adapter is assembled before the outbox exists; the adapter only ever
+	// calls it during a turn, long after this closure is assigned.
+	let agentErrorNotifier: ReturnType<typeof createAgentErrorNotifier> | undefined;
 	try {
 		backend = createDshAdapter({
 			ctx,
@@ -286,6 +291,12 @@ export function apply(ctx: Context, rawConfig: unknown): void {
 				convCfg.set(key, { activeSessionId: sessionId });
 			},
 			askUserQuestion,
+			// GH #19: quota / rate-limit failures become a Feishu notice instead
+			// of a silent no-reply. Classification + rate-limiting live in the
+			// notifier; this hook only forwards (it never throws).
+			onAgentError: (key, info) => {
+				agentErrorNotifier?.handle(key, info);
+			},
 			// GH #8: bridge sessions carry the bridge's permission preset at
 			// creation/resume — the host-wide default is never modified.
 			permissionMode: () => getCfg().permissionMode,
@@ -606,6 +617,38 @@ export function apply(ctx: Context, rawConfig: unknown): void {
 			} catch {
 				// best-effort
 			}
+		},
+	});
+
+	// GH #19: upstream quota / rate-limit (429) failures become a Feishu
+	// notice instead of a silent no-reply. Delivery rides the durable outbox
+	// (kind "notify") so it survives a Feishu hiccup; the notifier owns the
+	// classification and the per-conversation 10-minute cooldown that keeps a
+	// permanently exhausted quota from flooding the chat.
+	agentErrorNotifier = createAgentErrorNotifier({
+		logger,
+		notify: (key, text) => {
+			const route = routeStore.get(key);
+			if (!route?.chatId) {
+				// No route yet (error before any inbound message was routed):
+				// nothing to address. The log below still records the failure.
+				logger.warn(
+					`no Feishu route for ${key}; upstream quota/limit notice not delivered`,
+				);
+				return;
+			}
+			outbox.enqueue({
+				dedupeKey: `agent-error:${key}:${Date.now()}`,
+				laneKey: key,
+				route: {
+					sessionKey: key,
+					chatId: route.chatId,
+					chatType: route.chatType,
+					threadMessageId: route.threadMessageId,
+				},
+				kind: "notify",
+				payload: { kind: "text", text },
+			});
 		},
 	});
 
@@ -2039,14 +2082,26 @@ export function apply(ctx: Context, rawConfig: unknown): void {
 					logger.warn(
 						`turn ended '${reason}' with no output for ${key}`,
 					);
-					const chatId = routeStore.get(key)?.chatId;
-					if (chatId) {
-						void sender
-							.sendText(
-								chatId,
-								`⚠️ 本轮没有产出回复（turn ended: ${reason}）。请再发一条消息重试。若仍无回复，请检查 /model 是否指向可用的模型。`,
-							)
-							.catch(() => undefined);
+					// GH #19: a specific upstream notice (quota / rate limit) may
+					// already have reached this chat for the very same failure —
+					// do not stack a generic one on top of it. The notifier's
+					// window also rate-limits the generic notice itself, so a
+					// stuck conversation cannot spam one message per inbound.
+					if (agentErrorNotifier?.notifiedWithin(key)) {
+						logger.info(
+							`silent turn for ${key} already explained by an upstream quota/limit notice; skipping generic notice`,
+						);
+					} else {
+						agentErrorNotifier?.mark(key);
+						const chatId = routeStore.get(key)?.chatId;
+						if (chatId) {
+							void sender
+								.sendText(
+									chatId,
+									`⚠️ 本轮没有产出回复（turn ended: ${reason}）。请再发一条消息重试。若仍无回复，请检查 /model 是否指向可用的模型。`,
+								)
+								.catch(() => undefined);
+						}
 					}
 				}
 			}

@@ -1203,3 +1203,81 @@ test("adapter GH #15: assistant/message carries DSH's stable message id downstre
 	assert.ok(msg, "assistant/message forwarded");
 	assert.equal(msg?.messageId, "msg_abc123", "stable id threaded for dedupe keying");
 });
+
+// ---- GH #19: upstream quota / rate-limit errors must reach the bridge -------
+// Real incident: provider returned 429 AccountQuotaExceeded (weekly quota),
+// the adapter only logged `agent/error`, the Feishu DM got zero reply and the
+// user could not tell a dead bridge from an exhausted model quota.
+
+const VOLC_QUOTA_ERROR =
+	'429: {"code":"AccountQuotaExceeded","message":"You have exceeded the weekly usage quota. It will reset at 2026-11-23 00:00:00 +0800 CST."}';
+
+test("adapter GH #19: 429/quota agent errors are handed to the bridge (onAgentError)", async () => {
+	const registry = fakeRegistry();
+	const ctx = ctxOf(registry, undefined);
+	const seen: Array<{ key: string; text: string; code?: string }> = [];
+	const backend = createDshAdapter({
+		ctx,
+		sessionPrefix: "lark-link",
+		logger: silentLogger,
+		onAgentError: (key, info) => {
+			seen.push({ key, text: info.text, code: info.code });
+		},
+	});
+	const handle = await backend.ensureAgent("dm:ou_quota");
+	const agent = registry.agents.get(handle.sessionId) as {
+		emitAgentError(err: unknown): void;
+	};
+	agent.emitAgentError(new Error(VOLC_QUOTA_ERROR));
+
+	assert.equal(seen.length, 1, "quota error surfaced exactly once");
+	assert.equal(seen[0]!.key, "dm:ou_quota");
+	assert.match(seen[0]!.text, /AccountQuotaExceeded/);
+});
+
+test("adapter GH #19: image-input rejections keep their retry path and emit no notice", async () => {
+	const registry = fakeRegistry();
+	const ctx = ctxOf(registry, undefined);
+	const seen: string[] = [];
+	const backend = createDshAdapter({
+		ctx,
+		sessionPrefix: "lark-link",
+		logger: silentLogger,
+		onAgentError: (_key, info) => {
+			seen.push(info.text);
+		},
+	});
+	const handle = await backend.ensureAgent("dm:ou_img");
+	const agent = registry.agents.get(handle.sessionId) as {
+		emitAgentError(err: unknown): void;
+	};
+	agent.emitAgentError(
+		new Error('pi-ai model "glm-5.3" does not support image input'),
+	);
+	assert.equal(seen.length, 0, "image degradation is not an upstream limit notice");
+
+	// Unrelated failures are forwarded too — the adapter carries no policy;
+	// the bridge's notifier classifies and drops them (see
+	// test/unit/application/agent-error-notice.test.ts). Thus the generic
+	// silent-turn recovery keeps owning those.
+	agent.emitAgentError(new Error("ECONNREFUSED 127.0.0.1:443"));
+	assert.equal(seen.length, 1, "non-image failures reach the bridge for classification");
+});
+
+test("adapter GH #19: a throwing notice hook never breaks the agent/error handler", async () => {
+	const registry = fakeRegistry();
+	const ctx = ctxOf(registry, undefined);
+	const backend = createDshAdapter({
+		ctx,
+		sessionPrefix: "lark-link",
+		logger: silentLogger,
+		onAgentError: () => {
+			throw new Error("notice channel down");
+		},
+	});
+	const handle = await backend.ensureAgent("dm:ou_throw");
+	const agent = registry.agents.get(handle.sessionId) as {
+		emitAgentError(err: unknown): void;
+	};
+	assert.doesNotThrow(() => agent.emitAgentError(new Error(VOLC_QUOTA_ERROR)));
+});

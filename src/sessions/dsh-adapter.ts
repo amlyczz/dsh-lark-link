@@ -90,6 +90,16 @@ export interface DshAdapterDeps {
 	activeSessionId?: (key: string) => string | undefined;
 	/** Callback to persist the active session id for this conversation. */
 	setActiveSessionId?: (key: string, sessionId: string | undefined) => void;
+	/**
+	 * GH #19: hand every NON-image `agent/error` to the bridge. Only upstream
+	 * quota / rate-limit failures become a user-visible notice (the bridge
+	 * classifies), but the adapter stays policy-free: it forwards, the bridge
+	 * decides. Without this hook a turn that dies on an exhausted quota is a
+	 * silent no-reply on the Feishu side. Never called for image-input
+	 * rejections (they have their own text-only retry path), and a throwing
+	 * hook can never break the error handler.
+	 */
+	onAgentError?: (key: string, info: { text: string; code?: string }) => void;
 	logger?: { info(msg: string): void; warn(msg: string): void };
 }
 
@@ -1176,6 +1186,20 @@ export function createDshAdapter(deps: DshAdapterDeps): DshSessionBackend {
 								);
 							}
 						})();
+					}
+				} else {
+					// GH #19: not an image rejection → hand the failure to the
+					// bridge, which decides whether it is worth a user-visible
+					// notice (upstream quota / rate-limit). Swallow failures: a
+					// notice-channel outage must never mask the error handling.
+					try {
+						deps.onAgentError?.(key, { text: errText, code: errCode });
+					} catch (err) {
+						deps.logger?.warn(
+							`agent error notice hook failed for ${key}: ${
+								err instanceof Error ? err.message : String(err)
+							}`,
+						);
 					}
 				}
 			},

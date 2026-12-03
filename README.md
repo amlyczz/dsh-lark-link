@@ -42,6 +42,7 @@
 | 💬 **意图确认转发** | 模型提问（`ask_user_question`）→ **飞书意图确认卡片**（选项按钮 + 下拉多选 + 自定义输入），答完模型继续，飞书里完成完整交互闭环 |
 | 😊 **表情回执** | 收到消息随机表情"已收到"；回复完成 / 命令完成打 **DONE ✅**（只使用飞书实测有效 emoji） |
 | 💪 **出站零丢失** | 持久 Outbox（JSONL + at-least-once + 幂等键 + 分航道并行 + 失败离队不阻塞 + 周期清理），kill 重启自动续投；桥命令回复同样走 Outbox |
+| 🚨 **上游错误透传** | 模型额度/限流（429 `AccountQuotaExceeded` / `insufficient_quota` / rate limit）不再静默：飞书直接收到一条中文提示（含上游重置时间），同会话 10 分钟冷却防刷屏；非视觉模型的图片报错仍走自动纯文本重试，不会误报 |
 | 📥 **入站请求补发** | Agent **处理到一半**插件/dsh 崩溃/重启，重启后自动重新触发这条用户消息（不再静默丢请求）——Inbound WAL 持久化 + 原子快照压实 + 启动对账 + 次数上限/时间窗防空转；支持 `/lark replay` 手动触发与 `replay drop` 丢弃 |
 | 🛡 **连接自愈** | probe 驱动受控重连 + QuotaGovernor 配额熔断（窗口过期**自动解除、自动重连**）+ 断连补偿；环境代理自动规避 |
 | 🔒 **四级脱敏与 UTF-8 守护** | 敏感密钥（Bearer/sk-/app_secret/t-token 等）全链路自动脱敏；UTF-8 字符字节预算有界截断，杜绝卡片越界报错与乱码 |
@@ -210,6 +211,7 @@ MIT — 自由使用、修改、分发。
 | 💬 **Intent confirmation** | Model questions (`ask_user_question`) land as **Feishu intent-confirmation cards** (option buttons + multi-select dropdown + custom text); answer and the agent resumes |
 | 😊 **Reaction receipts** | Random "got it" reaction on inbound; **DONE ✅** on completion (only Feishu-validated emojis) |
 | 💪 **Outbound zero-loss** | Persistent Outbox (JSONL + at-least-once + idempotency + per-lane parallel + failure quarantine + periodic prune), resumes after kill/restart; bridge command replies ride the Outbox too |
+| 🚨 **Upstream error surfacing** | Model quota / rate-limit failures (429 `AccountQuotaExceeded` / `insufficient_quota` / rate limit) are no longer silent: the chat gets a short notice with the upstream reset time, rate-limited to one per conversation per 10 minutes; non-vision image rejections keep their automatic text-only retry |
 | 🆕 **Inbound request replay** | If the agent dies / plugin reloads / dsh restarts MID-TURN, the interrupted user message is auto re-triggered on boot (no more silently dropped requests) — durable Inbound WAL + boot reconciliation + attempt/time caps; `/status` shows the pending-replay count. **Opt out**: `/lark-config replay.auto=false` (or `DSH_LARK_AUTO_REPLAY=0`), then trigger manually with `/lark replay`; expired/exhausted records are surfaced as failed and droppable via `replay drop` |
 | 🛡 **Self-healing connection** | Probe-driven controlled reconnect + QuotaGovernor circuit breaker (auto-unblocks and reconnects after the quota window) + missed-message compensation; auto-avoids proxy env |
 | 🔀 **3-tier command routing** | Bridge commands → bridge; DSH commands → native; `/goal`, unknown `/xxx`, plain text → injected verbatim (no gates). **Skills need no prefix** — just describe the task |
